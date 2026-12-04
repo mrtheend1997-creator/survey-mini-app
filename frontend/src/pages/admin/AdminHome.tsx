@@ -8,6 +8,7 @@ import { meCan } from '../../permissions'
 import type { AdminSurvey } from '../../types'
 
 export interface Dashboard {
+  all_time: boolean
   date_from: string
   date_to: string
   kpi: { total_surveys: number; active_surveys: number; participants: number; completed: number; today: number }
@@ -35,15 +36,18 @@ export default function AdminHome() {
         <Spinner />
       ) : (
         k && (
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-            <KpiCard label={t('kpi_total')} value={k.total_surveys} />
-            <KpiCard label={t('kpi_active')} value={k.active_surveys} accent="green" />
-            <KpiCard label={t('kpi_participants')} value={k.participants} />
-            <KpiCard label={t('kpi_completed')} value={k.completed} accent="green" />
-            <div className="col-span-2 sm:col-span-1">
-              <KpiCard label={t('kpi_today')} value={k.today} />
+          <>
+            <div className="mt-4 text-sm text-muted">{t('allTime')}</div>
+            <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              <KpiCard label={t('kpi_total')} value={k.total_surveys} />
+              <KpiCard label={t('kpi_active')} value={k.active_surveys} accent="green" />
+              <KpiCard label={t('kpi_participants')} value={k.participants} />
+              <KpiCard label={t('kpi_completed')} value={k.completed} accent="green" />
+              <div className="col-span-2 sm:col-span-1">
+                <KpiCard label={t('kpi_today')} value={k.today} />
+              </div>
             </div>
-          </div>
+          </>
         )
       )}
 

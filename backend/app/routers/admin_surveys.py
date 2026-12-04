@@ -54,7 +54,7 @@ def survey_out(db: Session, user: User, s: Survey) -> dict:
     total = db.scalar(select(func.count(Response.id)).where(Response.survey_id == s.id)) or 0
     completed = (
         db.scalar(
-            select(func.count(Response.id)).where(Response.survey_id == s.id, Response.status == "completed")
+            select(func.count(Response.id)).where(Response.survey_id == s.id, Response.completed_at.is_not(None))
         )
         or 0
     )

@@ -66,7 +66,7 @@ export default function AdminStats() {
       {data && (
         <>
           <div className="mt-2 text-center text-sm text-muted">
-            {formatDate(data.date_from, lang)} — {formatDate(data.date_to, lang)}
+            {data.all_time ? t('allTime') : `${formatDate(data.date_from, lang)} — ${formatDate(data.date_to, lang)}`}
           </div>
           <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             <KpiCard label={t('kpi_total')} value={data.kpi.total_surveys} />
@@ -79,7 +79,10 @@ export default function AdminStats() {
           </div>
 
           <Card className="mt-4">
-            <div className="mb-2 font-semibold">📈 {t('responsesPerDay')}</div>
+            <div className="mb-2 font-semibold">
+              📈 {t('responsesPerDay')}
+              {data.all_time && <span className="ml-2 text-sm font-normal text-muted">({t('lastDays', { n: data.per_day.length })})</span>}
+            </div>
             <LineChartView data={data.per_day.map((d) => ({ label: formatDate(d.day, lang).slice(0, 5), value: d.count }))} />
           </Card>
 

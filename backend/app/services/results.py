@@ -81,9 +81,15 @@ def load_responses(db: Session, survey: Survey, version_id: int | None = None) -
     return responses, answers
 
 
+def people(responses) -> int:
+    """Distinct respondents: by user where it is known, each anonymous response on its own."""
+    return len({r.user_id for r in responses if r.user_id is not None}) + sum(1 for r in responses if r.user_id is None)
+
+
 def survey_results(db: Session, survey: Survey, version_id: int | None = None, loaded: tuple | None = None) -> dict:
     responses, answers = loaded if loaded is not None else load_responses(db, survey, version_id)
-    completed = [r for r in responses if r.status == "completed"]
+    # finished from the first submit on, also while the respondent is changing the answers
+    completed = [r for r in responses if r.completed_at is not None]
 
     answers_by_q: dict[int, list[dict]] = defaultdict(list)
     for r in completed:
@@ -99,14 +105,15 @@ def survey_results(db: Session, survey: Survey, version_id: int | None = None, l
         out_questions.append({**q, "answered": len(values), "not_applicable": skipped, "stats": question_stats(q, values, regions)})
 
     per_day = Counter(_local_day(r.completed_at) for r in completed if r.completed_at)
-    total = len(responses)
+    total = people(responses)
     return {
         "survey_id": survey.id,
+        # people, not attempts: a signed-in respondent counts once (anonymous responses one each)
         "participants": total,
         "completed": len(completed),
-        "in_progress": sum(1 for r in responses if r.status == "in_progress"),
-        "timed_out": sum(1 for r in responses if r.status == "timed_out"),
-        "completion_rate": round(len(completed) * 100 / total, 1) if total else 0.0,
+        "in_progress": sum(1 for r in responses if r.status == "in_progress" and r.completed_at is None),
+        "timed_out": sum(1 for r in responses if r.status == "timed_out" and r.completed_at is None),
+        "completion_rate": round(people(completed) * 100 / total, 1) if total else 0.0,
         "per_day": [{"day": d, "count": c} for d, c in sorted(per_day.items())],
         "questions": out_questions,
     }
