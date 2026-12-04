@@ -192,7 +192,7 @@ def build_workbook(db: Session, survey: Survey, lang: str = "ru", version_id: in
         return dt.astimezone(tz).strftime("%Y-%m-%d %H:%M") if dt else ""
 
     for n, resp in enumerate(responses, 1):
-        row = [n, t.get(f"st_{resp.status}", t["st_in_progress"]), stamp(aware(resp.started_at)), stamp(aware(resp.completed_at)), versions.get(resp.version_id, "")]
+        row = [n, t.get("st_completed" if resp.completed_at else f"st_{resp.status}", t["st_in_progress"]), stamp(aware(resp.started_at)), stamp(aware(resp.completed_at)), versions.get(resp.version_id, "")]
         if not anonymous:
             u = users.get(resp.user_id)
             info = resp.respondent_info or {}

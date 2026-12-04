@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response as HttpResponse
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..auth import require_role
@@ -37,6 +37,49 @@ def _day_start(d: date) -> datetime:
     return datetime.combine(d, time.min, tzinfo=_tz()).astimezone(timezone.utc)
 
 
+# A response counts as finished from its first submit on: `completed_at` is set then and kept,
+# also while the respondent reopens it to change answers (its status is "in_progress" meanwhile).
+DONE = Response.completed_at.is_not(None)
+CHART_DAYS = 30
+
+
+def _people(db: Session, ids: list[int], *conds) -> dict[int, int]:
+    """Participants per survey: distinct people, not attempts.
+
+    A signed-in respondent counts once however many times they started or repeated the survey.
+    Anonymous responses keep no user, so each of them counts as one participant.
+    """
+    out: dict[int, int] = dict.fromkeys(ids, 0)
+    if not ids:
+        return out
+    base = (Response.survey_id.in_(ids), *conds)
+    named = select(Response.survey_id, func.count(func.distinct(Response.user_id))).where(*base, Response.user_id.is_not(None))
+    anonymous = select(Response.survey_id, func.count(Response.id)).where(*base, Response.user_id.is_(None))
+    for q in (named, anonymous):
+        for sid, n in db.execute(q.group_by(Response.survey_id)):
+            out[sid] += n
+    return out
+
+
+def _people_total(db: Session, ids: list[int], *conds) -> int:
+    """Distinct people across the surveys: one person in three surveys is one participant."""
+    if not ids:
+        return 0
+    base = (Response.survey_id.in_(ids), *conds)
+    named = db.scalar(select(func.count(func.distinct(Response.user_id))).where(*base, Response.user_id.is_not(None))) or 0
+    anonymous = db.scalar(select(func.count(Response.id)).where(*base, Response.user_id.is_(None))) or 0
+    return named + anonymous
+
+
+def _per_survey(db: Session, ids: list[int], *conds) -> dict[int, int]:
+    out: dict[int, int] = dict.fromkeys(ids, 0)
+    if ids:
+        q = select(Response.survey_id, func.count(Response.id)).where(Response.survey_id.in_(ids), *conds)
+        for sid, n in db.execute(q.group_by(Response.survey_id)):
+            out[sid] = n
+    return out
+
+
 @router.get("/dashboard")
 def dashboard(
     survey_id: int | None = None,
@@ -45,80 +88,85 @@ def dashboard(
     user: User = Depends(staff),
     db: Session = Depends(get_db),
 ):
+    """Dashboard numbers.
+
+    Without dates the numbers are for all time (they must match the survey cards); the chart
+    then shows the last 30 days. With dates: participants are the people who started or
+    finished a response in the period, finished ones are those submitted in the period.
+    """
     # only the surveys whose results this person may see
     surveys = [s for s in db.scalars(viewable_surveys_query(db, user)) if "results_view" in perms.survey_permissions(db, user, s)]
-    ids = [s.id for s in surveys]
     if survey_id:
-        if survey_id not in ids:
+        if survey_id not in {s.id for s in surveys}:
             raise ApiError(403, "forbidden")
-        ids = [survey_id]
+        surveys = [s for s in surveys if s.id == survey_id]
+    ids = [s.id for s in surveys]
+
+    # a timed response whose time ran out while the app was closed is finished (or closed) now
+    for s in surveys:
+        if s.time_limit_minutes:
+            timing.expire_overdue(db, s)
 
     today = datetime.now(_tz()).date()
+    all_time = date_from is None and date_to is None
     d_to = date_to or today
-    d_from = date_from or (d_to - timedelta(days=29))
+    d_from = date_from or (d_to - timedelta(days=CHART_DAYS - 1))
     if d_from > d_to:
         d_from, d_to = d_to, d_from
+    lo, hi = _day_start(d_from), _day_start(d_to + timedelta(days=1))
 
-    def count(*conds) -> int:
-        if not ids:
-            return 0
-        return db.scalar(select(func.count(Response.id)).where(Response.survey_id.in_(ids), *conds)) or 0
-
-    in_range = (Response.started_at >= _day_start(d_from), Response.started_at < _day_start(d_to + timedelta(days=1)))
-    completed_in_range = (
-        Response.status == "completed",
-        Response.completed_at >= _day_start(d_from),
-        Response.completed_at < _day_start(d_to + timedelta(days=1)),
+    done_in_range = (DONE,) if all_time else (DONE, Response.completed_at >= lo, Response.completed_at < hi)
+    active_in_range = () if all_time else (
+        or_(and_(Response.started_at >= lo, Response.started_at < hi), and_(DONE, Response.completed_at >= lo, Response.completed_at < hi)),
     )
 
-    # completions per day (computed in Python to stay database-agnostic and timezone-correct)
+    # finished responses per day (computed in Python to stay database-agnostic and timezone-correct)
     series: dict[str, int] = {}
     d = d_from
     while d <= d_to:
         series[d.isoformat()] = 0
         d += timedelta(days=1)
     if ids:
-        for (dt,) in db.execute(select(Response.completed_at).where(Response.survey_id.in_(ids), *completed_in_range)):
-            key = dt.astimezone(_tz()).date().isoformat()
+        q = select(Response.completed_at).where(Response.survey_id.in_(ids), DONE, Response.completed_at >= lo, Response.completed_at < hi)
+        for (dt,) in db.execute(q):
+            key = timing.aware(dt).astimezone(_tz()).date().isoformat()
             if key in series:
                 series[key] += 1
 
     status_counts: dict[str, int] = {"draft": 0, "active": 0, "paused": 0, "finished": 0}
-    for s in surveys:
-        if not survey_id or s.id == survey_id:
-            status_counts[effective_status(s)] = status_counts.get(effective_status(s), 0) + 1
+    statuses = {s.id: effective_status(s) for s in surveys}
+    for st in statuses.values():
+        status_counts[st] = status_counts.get(st, 0) + 1
 
-    table = []
-    for s in surveys:
-        if survey_id and s.id != survey_id:
-            continue
-        total = db.scalar(select(func.count(Response.id)).where(Response.survey_id == s.id, *in_range)) or 0
-        done = db.scalar(select(func.count(Response.id)).where(Response.survey_id == s.id, *completed_in_range)) or 0
-        table.append(
-            {
-                "id": s.id,
-                "title_uz": s.title_uz,
-                "title_ru": s.title_ru,
-                "status": effective_status(s),
-                "participants": total,
-                "completed": done,
-                "completion_rate": round(done * 100 / total, 1) if total else 0.0,
-            }
-        )
-    table.sort(key=lambda r: r["completed"], reverse=True)
+    participants = _people(db, ids, *active_in_range)
+    finished_people = _people(db, ids, *done_in_range)
+    finished = _per_survey(db, ids, *done_in_range)
+    table = [
+        {
+            "id": s.id,
+            "title_uz": s.title_uz,
+            "title_ru": s.title_ru,
+            "status": statuses[s.id],
+            "participants": participants[s.id],
+            "completed": finished[s.id],
+            # share of the participants who finished: people, so repeated attempts can't pass 100 %
+            "completion_rate": round(finished_people[s.id] * 100 / participants[s.id], 1) if participants[s.id] else 0.0,
+        }
+        for s in surveys
+    ]
+    table.sort(key=lambda r: (r["completed"], r["participants"]), reverse=True)
 
     return {
+        "all_time": all_time,
         "date_from": d_from,
         "date_to": d_to,
         "kpi": {
             "total_surveys": len(ids),
-            "active_surveys": sum(1 for s in surveys if s.id in ids and effective_status(s) == "active"),
-            "participants": count(*in_range),
-            "completed": count(*completed_in_range),
-            "today": count(
-                Response.status == "completed",
-                Response.completed_at >= _day_start(today),
-                Response.completed_at < _day_start(today + timedelta(days=1)),
+            "active_surveys": sum(1 for st in statuses.values() if st == "active"),
+            "participants": _people_total(db, ids, *active_in_range),
+            "completed": sum(finished.values()),
+            "today": sum(
+                _per_survey(db, ids, DONE, Response.completed_at >= _day_start(today), Response.completed_at < _day_start(today + timedelta(days=1))).values()
             ),
         },
         "per_day": [{"day": k, "count": v} for k, v in series.items()],
@@ -231,8 +279,11 @@ def list_responses(
     s = get_survey_for(db, user, survey_id, "results_view")
     timing.expire_overdue(db, s)
     q = select(Response).where(Response.survey_id == s.id)
-    if status:
-        q = q.where(Response.status == status)
+    # a submitted response that is being changed right now still counts as finished
+    if status == "completed":
+        q = q.where(DONE)
+    elif status:
+        q = q.where(Response.status == status, Response.completed_at.is_(None))
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows = list(db.scalars(q.order_by(Response.id.desc()).offset((page - 1) * page_size).limit(page_size)))
     versions = {v.id: v for v in db.scalars(select(SurveyVersion).where(SurveyVersion.survey_id == s.id))}
@@ -244,7 +295,7 @@ def list_responses(
         out.append(
             {
                 "id": r.id,
-                "status": r.status,
+                "status": "completed" if r.completed_at else r.status,
                 "timed_out": r.timed_out,
                 "started_at": r.started_at,
                 "completed_at": r.completed_at,
